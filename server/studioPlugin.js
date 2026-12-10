@@ -61,7 +61,13 @@ function sanitizeName(name, fallback = 'file') {
 }
 
 function humanLabel(id) {
-  return id.replace(/[_-]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+  let clean = id.replace(/_ie[ns]\d+$/i, '').replace(/-big$/i, '');
+  clean = clean.replace(/[_-]+/g, ' ').trim();
+  if (clean.length > 30) {
+    const tail = clean.match(/\s(\d+)$/);
+    clean = clean.slice(0, 21).trim() + '…' + (tail ? ` #${tail[1]}` : ' #1');
+  }
+  return clean.replace(/\b\w/g, c => c.toUpperCase());
 }
 
 async function hasGdrive() {

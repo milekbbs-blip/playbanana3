@@ -895,7 +895,7 @@ function renderExportsList(exportsArr = []) {
   const root = $('exportList');
   if (!root) return;
   root.innerHTML = '';
-  for (const item of exportsArr.slice(0, 8)) {
+  for (const item of exportsArr.slice(0, 20)) {
     const row = document.createElement('div');
     row.className = 'export-item';
     const a = document.createElement('a');
@@ -933,10 +933,8 @@ function renderNb3Sets(sets = [], inputPhotos = []) {
     if (!inputPhotos.length) {
       info.textContent = '01_Vstup_Foto: zatím prázdné';
     } else {
-      const summary = inputPhotos.slice(0, 4)
-        .map(p => `${p.name} ${p.hasMaps ? '✓' : '(čeká na NB3 mapy)'}`)
-        .join(' · ');
-      info.textContent = `01_Vstup_Foto: ${summary}`;
+      const ready = inputPhotos.filter(p => p.hasMaps).length;
+      info.textContent = `01_Vstup_Foto: ${ready}/${inputPhotos.length} fotek s NB3 mapami ✓`;
     }
   }
 }
@@ -1531,15 +1529,41 @@ async function maybeAutoExport() {
   }
 }
 
+async function exportAllSets() {
+  const data = await refreshMapSets({ syncDrive: false });
+  const sets = data.sets || [];
+  if (!sets.length) return;
+  const allBtn = $('exportAllSets');
+  if (allBtn) allBtn.disabled = true;
+  for (let idx = 0; idx < sets.length; idx++) {
+    const s = sets[idx];
+    setExportStatus(`Dávkový export (${idx + 1}/${sets.length}): ${s.label}…`);
+    await loadNb3Set(s, { skipAutoExport: true });
+    await exportGlb({ auto: true });
+    await exportMp4({ auto: true, preset: $('flyPreset').value || 'orbit-dolly' });
+  }
+  // Finish on the primary (#1) hero scene if present
+  const hero = sets.find(s => /_ien\d+$/i.test(s.id)) || sets[0];
+  if (hero && currentSceneName !== hero.id) {
+    await loadNb3Set(hero, { skipAutoExport: true });
+  }
+  if (allBtn) allBtn.disabled = false;
+  setExportStatus(`✓ Dávkový export hotov: ${sets.length} sad (GLB + MP4 3D Orbit + Dolly) v 03_Export_GLB`);
+}
+
 $('exportGlb').addEventListener('click', () => exportGlb({ auto: false }));
 $('exportMp4').addEventListener('click', () => exportMp4({ auto: false }));
+$('exportAllSets')?.addEventListener('click', exportAllSets);
 
-// Restore or apply URL query parameters (?set=<id>&autoExport=off|glb|mp4|both)
+// Restore or apply URL query parameters (?set=<id>&autoExport=off|glb|mp4|both&exportAll=1)
 const urlParams = new URLSearchParams(location.search);
 const savedAuto = localStorage.getItem('atos_auto_export');
-const initialAuto = urlParams.get('autoExport') || savedAuto || 'glb';
+const initialAuto = urlParams.get('autoExport') || savedAuto || 'both';
 if (['off', 'glb', 'mp4', 'both'].includes(initialAuto)) {
   $('autoExport').value = initialAuto;
+}
+if (urlParams.get('preset') && ['orbit-dolly', 'dolly-in', 'turntable'].includes(urlParams.get('preset'))) {
+  $('flyPreset').value = urlParams.get('preset');
 }
 $('autoExport').addEventListener('change', async e => {
   localStorage.setItem('atos_auto_export', e.target.value);
@@ -1553,6 +1577,7 @@ window.__studio = {
   loadNb3Set,
   exportGlb,
   exportMp4,
+  exportAllSets,
   getSets: () => studioSets,
   getCurrentScene: () => currentSceneName,
 };
@@ -1564,14 +1589,20 @@ requestAnimationFrame(frame);
 
 (async function initStudio() {
   const requestedSet = urlParams.get('set');
+  const exportAll = urlParams.get('exportAll') === '1';
   const data = await refreshMapSets({ syncDrive: false });
   const sets = data.sets || [];
+  if (exportAll && sets.length > 0) {
+    await exportAllSets();
+    return;
+  }
   if (requestedSet) {
     const found = sets.find(s => s.id === requestedSet);
     if (found) { await loadNb3Set(found); return; }
   }
   if (sets.length > 0) {
-    await loadNb3Set(sets[0]);
+    const hero = sets.find(s => /_ien\d+$/i.test(s.id)) || sets[0];
+    await loadNb3Set(hero);
   } else {
     document.querySelector('#samples button')?.click();
   }

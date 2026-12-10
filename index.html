@@ -121,9 +121,9 @@
       <label class="row"><span>Auto-export</span>
         <select id="autoExport">
           <option value="off">Vypnuto (ručně)</option>
-          <option value="glb" selected>Auto .GLB model</option>
+          <option value="glb">Auto .GLB model</option>
           <option value="mp4">Auto .MP4 průlet</option>
-          <option value="both">Auto .GLB + .MP4</option>
+          <option value="both" selected>Auto .GLB + .MP4</option>
         </select>
       </label>
       <label class="row"><span>Trasa průletu</span>
@@ -145,6 +145,7 @@
         <button id="exportGlb">Export .GLB</button>
         <button id="exportMp4">Export .MP4 průlet</button>
       </div>
+      <button id="exportAllSets" class="wide">⚡ Exportovat všechny sady (GLB + MP4)</button>
       <button id="reset" class="wide">Reset view</button>
       <div id="exportStatus" class="export-status"></div>
       <div id="exportList" class="export-list"></div>
