@@ -870,9 +870,23 @@ async function loadNb3Set(setObj, { skipAutoExport = false } = {}) {
   setExportStatus(`Načítám sadu 02_Mapy_NB3/${setObj.id}…`);
   for (const t of TYPES) setMap(t, null);
   await Promise.all(TYPES.map(async t => {
+    const rel = setObj.relPaths?.[t];
     const url = setObj.files[t];
-    if (!url) return;
-    try { setMap(t, await loadImage(url), url); } catch (e) { console.warn('Could not load map', t, url, e); }
+    if (!rel && !url) return;
+    try {
+      if (rel) {
+        const fileRes = await callStudioWs('atos:read-file', { rel }, 20000);
+        if (fileRes && fileRes.ok && fileRes.b64) {
+          const bin = atob(fileRes.b64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const blobUrl = URL.createObjectURL(new Blob([bytes], { type: fileRes.mime || 'image/png' }));
+          setMap(t, await loadImage(blobUrl), blobUrl);
+          return;
+        }
+      }
+      if (url) setMap(t, await loadImage(url), url);
+    } catch (e) { console.warn('Could not load map', t, url, e); }
   }));
   build(false);
   setExportStatus(`Načtena sada: ${setObj.id} (${Object.keys(setObj.files).join(', ')})`);

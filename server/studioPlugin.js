@@ -630,6 +630,21 @@ export function atosStudioPlugin(options = {}) {
         reply(client, 'atos:done', { id: msg?.id, ok: false, error: err.message });
       }
     });
+    ws.on('atos:read-file', async (msg, client) => {
+      try {
+        const rel = String(msg?.rel || '');
+        const resolved = path.resolve(studioRoot, rel);
+        if (!resolved.startsWith(studioRoot + path.sep) || !fs.existsSync(resolved)) {
+          throw new Error('File not found');
+        }
+        const ext = path.extname(resolved).toLowerCase();
+        const mime = MIME_BY_EXT[ext] || 'application/octet-stream';
+        const b64 = fs.readFileSync(resolved).toString('base64');
+        reply(client, 'atos:done', { id: msg?.id, ok: true, mime, b64 });
+      } catch (err) {
+        reply(client, 'atos:done', { id: msg?.id, ok: false, error: err.message });
+      }
+    });
     ws.on('atos:sync-drive', async (msg, client) => {
       try {
         const res = await performFullDriveSync();
