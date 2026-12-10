@@ -639,8 +639,17 @@ export function atosStudioPlugin(options = {}) {
         }
         const ext = path.extname(resolved).toLowerCase();
         const mime = MIME_BY_EXT[ext] || 'application/octet-stream';
-        const b64 = fs.readFileSync(resolved).toString('base64');
-        reply(client, 'atos:done', { id: msg?.id, ok: true, mime, b64 });
+        const buf = fs.readFileSync(resolved);
+        const step = 96 * 1024; // ~128 KB base64 per WS message
+        let seq = 0;
+        for (let off = 0; off < buf.length; off += step) {
+          reply(client, 'atos:file-chunk', {
+            id: msg?.id,
+            seq: seq++,
+            b64: buf.subarray(off, off + step).toString('base64'),
+          });
+        }
+        reply(client, 'atos:done', { id: msg?.id, ok: true, mime, totalChunks: seq });
       } catch (err) {
         reply(client, 'atos:done', { id: msg?.id, ok: false, error: err.message });
       }

@@ -869,25 +869,22 @@ async function loadNb3Set(setObj, { skipAutoExport = false } = {}) {
   document.querySelectorAll('#nb3Sets button').forEach(b => b.classList.toggle('on', b.dataset.setId === setObj.id));
   setExportStatus(`Načítám sadu 02_Mapy_NB3/${setObj.id}…`);
   for (const t of TYPES) setMap(t, null);
-  await Promise.all(TYPES.map(async t => {
+  for (const t of TYPES) {
     const rel = setObj.relPaths?.[t];
     const url = setObj.files[t];
-    if (!rel && !url) return;
+    if (!rel && !url) continue;
     try {
+      let loaded = false;
       if (rel) {
-        const fileRes = await callStudioWs('atos:read-file', { rel }, 20000);
-        if (fileRes && fileRes.ok && fileRes.b64) {
-          const bin = atob(fileRes.b64);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-          const blobUrl = URL.createObjectURL(new Blob([bytes], { type: fileRes.mime || 'image/png' }));
+        const blobUrl = await readStudioFileBlobUrl(rel, 30000);
+        if (blobUrl) {
           setMap(t, await loadImage(blobUrl), blobUrl);
-          return;
+          loaded = true;
         }
       }
-      if (url) setMap(t, await loadImage(url), url);
+      if (!loaded && url) setMap(t, await loadImage(url), url);
     } catch (e) { console.warn('Could not load map', t, url, e); }
-  }));
+  }
   build(false);
   setExportStatus(`Načtena sada: ${setObj.id} (${Object.keys(setObj.files).join(', ')})`);
   if (!skipAutoExport) await maybeAutoExport();
@@ -1142,10 +1139,19 @@ function uint8ToBase64Url(bytes) {
 
 const pendingWsRpcs = new Map();
 const pendingWsPings = new Map();
+const pendingWsFileChunks = new Map();
 if (import.meta.hot) {
   import.meta.hot.on('atos:pong', (payload) => {
     const w = payload && pendingWsPings.get(payload.id);
     if (w) { pendingWsPings.delete(payload.id); w(true); }
+  });
+  import.meta.hot.on('atos:file-chunk', (payload) => {
+    if (!payload || !payload.id) return;
+    if (!pendingWsFileChunks.has(payload.id)) pendingWsFileChunks.set(payload.id, []);
+    const bin = atob(payload.b64 || '');
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    pendingWsFileChunks.get(payload.id)[payload.seq] = arr;
   });
   import.meta.hot.on('atos:done', (payload) => {
     const waiter = payload && pendingWsRpcs.get(payload.id);
@@ -1176,13 +1182,31 @@ async function waitWsAlive(timeoutMs = 3000) {
 }
 
 async function callStudioWs(event, payload = {}, timeoutMs = 15000) {
-  if (!(await waitWsAlive(2500))) return null;
+  if (!(await waitWsAlive(3000))) return null;
   const id = `r_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   return new Promise((resolve) => {
-    const t = setTimeout(() => { pendingWsRpcs.delete(id); resolve(null); }, timeoutMs);
+    const t = setTimeout(() => { pendingWsRpcs.delete(id); pendingWsFileChunks.delete(id); resolve(null); }, timeoutMs);
     pendingWsRpcs.set(id, (res) => { clearTimeout(t); resolve(res); });
     import.meta.hot.send(event, { ...payload, id });
   });
+}
+
+async function readStudioFileBlobUrl(rel, timeoutMs = 30000) {
+  if (!(await waitWsAlive(3000))) return null;
+  const id = `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const done = await new Promise((resolve) => {
+    const t = setTimeout(() => {
+      pendingWsRpcs.delete(id);
+      pendingWsFileChunks.delete(id);
+      resolve(null);
+    }, timeoutMs);
+    pendingWsRpcs.set(id, (res) => { clearTimeout(t); resolve(res); });
+    import.meta.hot.send('atos:read-file', { rel, id });
+  });
+  const parts = pendingWsFileChunks.get(id) || [];
+  pendingWsFileChunks.delete(id);
+  if (!done || !done.ok || !parts.length) return null;
+  return URL.createObjectURL(new Blob(parts.filter(Boolean), { type: done.mime || 'image/png' }));
 }
 
 async function sendStudioPayload({ op, name, blob, fps = 30, inputFormat = 'mjpeg', postUrl }) {
@@ -1201,7 +1225,7 @@ async function sendStudioPayload({ op, name, blob, fps = 30, inputFormat = 'mjpe
         }, 120000);
         pendingWsRpcs.set(id, (res) => { clearTimeout(t); resolve(res); });
       });
-      const chunkSize = 192 * 1024;
+      const chunkSize = 96 * 1024; // ~128 KB base64 per WS message
       let seq = 0;
       for (let off = 0; off < bytes.length; off += chunkSize) {
         import.meta.hot.send('atos:chunk', {
@@ -1209,6 +1233,7 @@ async function sendStudioPayload({ op, name, blob, fps = 30, inputFormat = 'mjpe
           seq: seq++,
           b64: uint8ToBase64(bytes.subarray(off, off + chunkSize)),
         });
+        if (seq % 8 === 0) await new Promise(r => setTimeout(r, 8));
       }
       import.meta.hot.send('atos:commit', { id, op, name, fps, inputFormat, syncDrive: true });
       const out = await wsPromise;
