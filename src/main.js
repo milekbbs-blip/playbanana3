@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
+import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
 import { createBalls } from './balls.js';
 import { createPaint } from './paint.js';
 import { TYPES, loadImage, rasterize, classify, decodeDepth, smoothDepth, normalGradients, findBreaks, refineWithNormals, fitBackground, NORMAL_X, wToMetres, metresToW, estimateShift } from './maps.js';
@@ -25,7 +27,19 @@ const P = {
 // ---------- three ----------
 const canvas = $('gl');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const isSoftwareGl = (() => {
+  try {
+    const gl = renderer.getContext();
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const name = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '') : '';
+    return /swiftshader|llvmpipe|software/i.test(name);
+  } catch { return false; }
+})();
+if (isSoftwareGl) {
+  P.detail = 512;
+  if ($('detail')) $('detail').value = '512';
+}
+renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(devicePixelRatio, 2));
 renderer.setClearColor(0x0d0f12);
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(55, 1, 0.01, 5000);
@@ -789,6 +803,11 @@ window.__demo = {
 };
 
 // ---------- maps in and out ----------
+let currentSceneName = 'scene';
+let currentSourceKind = 'sample';
+let studioSets = [];
+let exportingNow = false;
+
 function setMap(type, img, url) {
   if (maps[type] && maps[type].url.startsWith('blob:')) URL.revokeObjectURL(maps[type].url);
   maps[type] = img ? { img, url } : null;
@@ -815,12 +834,23 @@ async function addFiles(files, forced) {
       setMap(type, img, url);
     } catch { URL.revokeObjectURL(url); }
   }
-  document.querySelectorAll('#samples button').forEach(x => x.classList.remove('on'));
+  const isNewScene = !hadAny || taken.has('color') || taken.has('depth');
+  if (isNewScene) {
+    const stem = imgs[0].name.replace(/\.(png|jpe?g|webp)$/i, '')
+      .replace(/[._-](bgdepth|background|bg|depth|hloubka|normals?|normaly|segments?|colou?r|photo|foto)$/i, '');
+    currentSceneName = stem || 'custom_scene';
+    currentSourceKind = 'drop';
+  }
+  document.querySelectorAll('#samples button, #nb3Sets button').forEach(x => x.classList.remove('on'));
   // a new picture or depth map is a new scene: go back to the starting view
-  build(hadAny && !taken.has('color') && !taken.has('depth'));
+  build(!isNewScene);
+  if (isNewScene) await maybeAutoExport();
 }
 
 async function loadSample(dir) {
+  currentSceneName = dir;
+  currentSourceKind = 'sample';
+  document.querySelectorAll('#nb3Sets button').forEach(x => x.classList.remove('on'));
   const base = `${import.meta.env.BASE_URL}samples/${dir}/`;
   const files = { color: 'color.jpg', depth: 'depth.png', normals: 'normals.png', segments: 'segments.png',
     background: 'background.jpg', bgdepth: 'bgdepth.png' };
@@ -830,6 +860,170 @@ async function loadSample(dir) {
   }));
   build(false);
 }
+
+async function loadNb3Set(setObj, { skipAutoExport = false } = {}) {
+  if (!setObj || !setObj.files) return;
+  currentSceneName = setObj.id;
+  currentSourceKind = 'nb3';
+  document.querySelectorAll('#samples button').forEach(x => x.classList.remove('on'));
+  document.querySelectorAll('#nb3Sets button').forEach(b => b.classList.toggle('on', b.dataset.setId === setObj.id));
+  setExportStatus(`Načítám sadu 02_Mapy_NB3/${setObj.id}…`);
+  for (const t of TYPES) setMap(t, null);
+  await Promise.all(TYPES.map(async t => {
+    const url = setObj.files[t];
+    if (!url) return;
+    try { setMap(t, await loadImage(url), url); } catch (e) { console.warn('Could not load map', t, url, e); }
+  }));
+  build(false);
+  setExportStatus(`Načtena sada: ${setObj.id} (${Object.keys(setObj.files).join(', ')})`);
+  if (!skipAutoExport) await maybeAutoExport();
+}
+
+function formatBytes(bytes) {
+  if (!bytes) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function setExportStatus(msg) {
+  const el = $('exportStatus');
+  if (el) el.textContent = msg || '';
+}
+
+function renderExportsList(exportsArr = []) {
+  const root = $('exportList');
+  if (!root) return;
+  root.innerHTML = '';
+  for (const item of exportsArr.slice(0, 8)) {
+    const row = document.createElement('div');
+    row.className = 'export-item';
+    const a = document.createElement('a');
+    a.href = item.downloadUrl || item.url;
+    a.download = item.name;
+    a.textContent = `⬇ ${item.name}`;
+    a.title = `Stáhnout ${item.rel || item.name}`;
+    const sz = document.createElement('span');
+    sz.textContent = formatBytes(item.size);
+    row.append(a, sz);
+    root.append(row);
+  }
+}
+
+const ROLE_BADGE = { color: 'C', depth: 'D', normals: 'N', segments: 'S', background: 'BG', bgdepth: 'BD' };
+
+function renderNb3Sets(sets = [], inputPhotos = []) {
+  studioSets = sets;
+  const root = $('nb3Sets');
+  const empty = $('nb3Empty');
+  root.innerHTML = '';
+  empty.style.display = sets.length ? 'none' : 'block';
+  for (const s of sets) {
+    const b = document.createElement('button');
+    b.dataset.setId = s.id;
+    b.className = currentSourceKind === 'nb3' && currentSceneName === s.id ? 'on' : '';
+    const badges = TYPES.filter(t => s.files[t]).map(t => ROLE_BADGE[t]).join('·');
+    b.innerHTML = `${s.label}<span class="chip-badge">${badges}</span>`;
+    b.title = `Načíst sadu ${s.id} ze složky 02_Mapy_NB3 (${Object.keys(s.files).join(', ')})`;
+    b.addEventListener('click', () => loadNb3Set(s));
+    root.append(b);
+  }
+  const info = $('inputPhotosInfo');
+  if (info) {
+    if (!inputPhotos.length) {
+      info.textContent = '01_Vstup_Foto: zatím prázdné';
+    } else {
+      const summary = inputPhotos.slice(0, 4)
+        .map(p => `${p.name} ${p.hasMaps ? '✓' : '(čeká na NB3 mapy)'}`)
+        .join(' · ');
+      info.textContent = `01_Vstup_Foto: ${summary}`;
+    }
+  }
+}
+
+async function refreshMapSets({ syncDrive = false } = {}) {
+  if (!syncDrive) {
+    const wsData = await callStudioWs('atos:mapsets', {}, 2000);
+    if (wsData && wsData.ok) {
+      renderNb3Sets(wsData.sets || [], wsData.inputPhotos || []);
+      renderExportsList(wsData.exports || []);
+      return wsData;
+    }
+  }
+  try {
+    const res = await fetch(`/api/mapsets${syncDrive ? '?sync=1' : ''}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    renderNb3Sets(data.sets || [], data.inputPhotos || []);
+    renderExportsList(data.exports || []);
+    return data;
+  } catch {
+    // Optional static manifest fallback when hosted without Vite dev/preview server
+    try {
+      const res = await fetch(`${import.meta.env.BASE_URL}02_Mapy_NB3/manifest.json`);
+      if (res.ok) {
+        const data = await res.json();
+        renderNb3Sets(data.sets || [], []);
+        return data;
+      }
+    } catch { /* ignore */ }
+    renderNb3Sets([], []);
+    return { sets: [], inputPhotos: [], exports: [] };
+  }
+}
+
+$('refreshSets').addEventListener('click', async () => {
+  setExportStatus('Obnovuji sady ze složky 02_Mapy_NB3…');
+  const data = await refreshMapSets({ syncDrive: false });
+  setExportStatus(`Nalezeno sad v 02_Mapy_NB3: ${(data.sets || []).length}`);
+});
+
+$('syncDrive').addEventListener('click', async () => {
+  const btn = $('syncDrive');
+  btn.disabled = true;
+  setExportStatus('Synchronizuji s Google Drive (Atos_3D_studio)…');
+  try {
+    let data = await callStudioWs('atos:sync-drive', {}, 120000);
+    if (!data) {
+      const res = await fetch('/api/sync-drive');
+      data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    if (data.ok === false) throw new Error(data.error || 'Sync failed');
+    renderNb3Sets(data.sets || [], data.inputPhotos || []);
+    renderExportsList(data.exports || []);
+    setExportStatus(`Drive sync hotov (${(data.sets || []).length} sad v 02_Mapy_NB3)`);
+  } catch (e) {
+    setExportStatus(`Drive sync selhal: ${e.message}`);
+  }
+  btn.disabled = false;
+});
+
+$('uploadPhotoBtn').addEventListener('click', () => $('studioPhotoInput').click());
+$('studioPhotoInput').addEventListener('change', async e => {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  setExportStatus(`Nahrávám ${file.name} do 01_Vstup_Foto…`);
+  try {
+    const data = await sendStudioPayload({
+      op: 'upload-photo',
+      name: file.name,
+      blob: file,
+      postUrl: `/api/upload-photo?name=${encodeURIComponent(file.name)}&syncDrive=1`,
+    });
+    if (!data || !data.ok) throw new Error(data?.error || 'Upload failed');
+    if (data.sets) {
+      renderNb3Sets(data.sets || [], data.inputPhotos || []);
+      renderExportsList(data.exports || []);
+    } else {
+      await refreshMapSets();
+    }
+    setExportStatus(`Vloženo do 01_Vstup_Foto/${data.name} ✓`);
+  } catch (err) {
+    setExportStatus(`Nahrání selhalo: ${err.message}`);
+  }
+});
 
 function drawSlots() {
   const root = $('slots');
@@ -920,19 +1114,170 @@ bind('spec', 'spec', Number, false);
 $('sway').addEventListener('change', e => { P.sway = e.target.checked; });
 $('reset').addEventListener('click', resetView);
 
-// ---------- GLB export ----------
+// ---------- GLB & MP4 camera flythrough export ----------
+function uint8ToBase64(bytes) {
+  let bin = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+  }
+  return btoa(bin);
+}
+
+function uint8ToBase64Url(bytes) {
+  return uint8ToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+const pendingWsRpcs = new Map();
+const pendingWsPings = new Map();
+if (import.meta.hot) {
+  import.meta.hot.on('atos:pong', (payload) => {
+    const w = payload && pendingWsPings.get(payload.id);
+    if (w) { pendingWsPings.delete(payload.id); w(true); }
+  });
+  import.meta.hot.on('atos:done', (payload) => {
+    const waiter = payload && pendingWsRpcs.get(payload.id);
+    if (waiter) {
+      pendingWsRpcs.delete(payload.id);
+      waiter(payload);
+    }
+  });
+}
+
+async function waitWsAlive(timeoutMs = 3000) {
+  if (!import.meta.hot) return false;
+  const id = `p_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  return new Promise((resolve) => {
+    const start = performance.now();
+    const timer = setInterval(() => {
+      if (performance.now() - start >= timeoutMs) {
+        clearInterval(timer);
+        pendingWsPings.delete(id);
+        resolve(false);
+        return;
+      }
+      import.meta.hot.send('atos:ping', { id });
+    }, 200);
+    pendingWsPings.set(id, () => { clearInterval(timer); resolve(true); });
+    import.meta.hot.send('atos:ping', { id });
+  });
+}
+
+async function callStudioWs(event, payload = {}, timeoutMs = 15000) {
+  if (!(await waitWsAlive(2500))) return null;
+  const id = `r_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  return new Promise((resolve) => {
+    const t = setTimeout(() => { pendingWsRpcs.delete(id); resolve(null); }, timeoutMs);
+    pendingWsRpcs.set(id, (res) => { clearTimeout(t); resolve(res); });
+    import.meta.hot.send(event, { ...payload, id });
+  });
+}
+
+async function sendStudioPayload({ op, name, blob, fps = 30, inputFormat = 'mjpeg', postUrl }) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const id = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+  // 1. Vite HMR WebSocket (avoids HTTP POST restrictions in read-only preview proxies)
+  if (import.meta.hot) {
+    try {
+      const alive = await waitWsAlive(3000);
+      if (!alive) throw new Error('WS unavailable');
+      const wsPromise = new Promise((resolve, reject) => {
+        const t = setTimeout(() => {
+          pendingWsRpcs.delete(id);
+          reject(new Error('WS timeout'));
+        }, 120000);
+        pendingWsRpcs.set(id, (res) => { clearTimeout(t); resolve(res); });
+      });
+      const chunkSize = 192 * 1024;
+      let seq = 0;
+      for (let off = 0; off < bytes.length; off += chunkSize) {
+        import.meta.hot.send('atos:chunk', {
+          id,
+          seq: seq++,
+          b64: uint8ToBase64(bytes.subarray(off, off + chunkSize)),
+        });
+      }
+      import.meta.hot.send('atos:commit', { id, op, name, fps, inputFormat, syncDrive: true });
+      const out = await wsPromise;
+      if (out && out.ok) return out;
+    } catch { /* fall through */ }
+  }
+
+  // 2. Chunked HTTP GET RPC (works behind GET-only HTTP preview proxies without WebSocket)
+  try {
+    const step = 4500;
+    const tasks = [];
+    let seq = 0;
+    for (let off = 0; off < bytes.length; off += step) {
+      const s = seq++;
+      const d = uint8ToBase64Url(bytes.subarray(off, off + step));
+      tasks.push(() => fetch(`/api/rpc-chunk?id=${encodeURIComponent(id)}&seq=${s}&d=${d}`));
+    }
+    const concurrency = 16;
+    for (let i = 0; i < tasks.length; i += concurrency) {
+      const batch = tasks.slice(i, i + concurrency).map(fn => fn());
+      const resArr = await Promise.all(batch);
+      if (resArr.some(r => !r.ok)) throw new Error('Chunked GET rejected');
+    }
+    const commitUrl = `/api/rpc-commit?id=${encodeURIComponent(id)}&op=${encodeURIComponent(op)}` +
+      `&name=${encodeURIComponent(name)}&fps=${fps}&inputFormat=${encodeURIComponent(inputFormat)}&syncDrive=1`;
+    const commitRes = await fetch(commitUrl);
+    if (commitRes.ok) {
+      const out = await commitRes.json();
+      if (out && out.ok) return out;
+    }
+  } catch { /* fall through */ }
+
+  // 3. Standard HTTP POST
+  if (postUrl) {
+    const res = await fetch(postUrl, { method: 'POST', body: blob });
+    if (res.ok) return await res.json();
+  }
+  return null;
+}
+
+function triggerBrowserDownload(blobOrUrl, fileName) {
+  const isBlob = blobOrUrl instanceof Blob;
+  const url = isBlob ? URL.createObjectURL(blobOrUrl) : blobOrUrl;
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  if (isBlob) setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+async function refreshExportsOnly() {
+  const wsData = await callStudioWs('atos:mapsets', {}, 2000);
+  if (wsData && wsData.ok) {
+    renderExportsList(wsData.exports || []);
+    return;
+  }
+  try {
+    const res = await fetch('/api/exports');
+    if (res.ok) {
+      const data = await res.json();
+      renderExportsList(data.exports || []);
+    }
+  } catch { /* ignore */ }
+}
+
 // Writes the surfaces currently shown as one binary glTF: positions in the
 // scene's own units (metres for Nano Banana 3 depth), normals, and the picture
 // as vertex colours on an unlit material, so it opens looking like the photo.
-// Lights, balls and paint are not part of it.
-async function exportGlb() {
+async function exportGlb({ auto = false } = {}) {
   const shown = layers.filter(l => l.role !== 'fg' || P.showFg);
-  if (!shown.length) return;
-  const btn = $('exportGlb'), label = btn.textContent;
-  btn.disabled = true; btn.textContent = 'Exporting…';
+  if (!shown.length || exportingNow) return null;
+  exportingNow = true;
+  const btn = $('exportGlb'), mp4Btn = $('exportMp4'), label = btn.textContent;
+  btn.disabled = true; mp4Btn.disabled = true; btn.textContent = 'Exportuji…';
+  const fileName = `${currentSceneName || 'scene'}.glb`;
+  setExportStatus(`Generuji 3D model ${fileName}…`);
+  let result = null;
   try {
-    const { GLTFExporter } = await import('three/addons/exporters/GLTFExporter.js');
-    const root = new THREE.Group(); root.name = 'scene';
+    const root = new THREE.Group(); root.name = currentSceneName || 'scene';
     const mat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide });
     const toLinear = new Float32Array(256);
     for (let i = 0; i < 256; i++) { const c = i / 255; toLinear[i] = c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; }
@@ -949,21 +1294,286 @@ async function exportGlb() {
       root.add(mesh);
     }
     const glb = await new GLTFExporter().parseAsync(root, { binary: true });
-    const url = URL.createObjectURL(new Blob([glb], { type: 'model/gltf-binary' }));
-    const a = document.createElement('a');
-    const from = maps.color && maps.color.url ? maps.color.url.match(/samples\/([^/]+)\//) : null;
-    a.href = url; a.download = `${from ? from[1] : 'scene'}.glb`;
-    document.body.append(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    const blob = new Blob([glb], { type: 'model/gltf-binary' });
+    let savedOnServer = false;
+    try {
+      const saved = await sendStudioPayload({
+        op: 'save-export',
+        name: fileName,
+        blob,
+        postUrl: `/api/save-export?name=${encodeURIComponent(fileName)}&syncDrive=1`,
+      });
+      if (saved && saved.ok) {
+        result = saved;
+        savedOnServer = true;
+        if (saved.exports) renderExportsList(saved.exports);
+        else await refreshExportsOnly();
+      }
+    } catch { /* static mode */ }
+
+    if (!auto || !savedOnServer) {
+      triggerBrowserDownload(blob, fileName);
+    }
+    setExportStatus(
+      savedOnServer
+        ? `✓ GLB uloženo do 03_Export_GLB/${fileName} (${formatBytes(glb.byteLength)})`
+        : `✓ GLB staženo: ${fileName} (${formatBytes(glb.byteLength)})`,
+    );
+    if (!result) result = { ok: true, name: fileName, size: glb.byteLength };
   } catch (e) {
-    console.error(e); alert('Export failed: ' + e.message);
+    console.error(e);
+    setExportStatus(`Export GLB selhal: ${e.message}`);
+    if (!auto) alert('Export GLB failed: ' + e.message);
+  } finally {
+    btn.disabled = false; mp4Btn.disabled = false; btn.textContent = label;
+    exportingNow = false;
   }
-  btn.disabled = false; btn.textContent = label;
+  return result;
 }
-$('exportGlb').addEventListener('click', exportGlb);
+
+function computeFlyPose(preset, u, homePose, R) {
+  const pos = new THREE.Vector3();
+  const target = new THREE.Vector3();
+  if (preset === 'dolly-in') {
+    const e = u * u * (3 - 2 * u);
+    pos.set(
+      Math.sin(Math.PI * u) * 0.08 * R,
+      Math.sin(Math.PI * u) * 0.03 * R,
+      -0.32 * R * e,
+    );
+    target.set(0, -0.015 * R * e, -R * (1 + 0.14 * e));
+  } else if (preset === 'turntable') {
+    const angle = Math.sin(2 * Math.PI * u) * 0.22;
+    pos.set(
+      Math.sin(angle) * R,
+      Math.sin(Math.PI * u) * 0.05 * R,
+      -R + Math.cos(angle) * R,
+    );
+    target.copy(homePose.target);
+  } else {
+    // orbit-dolly: smooth 3D orbital arc combined with forward dolly push-in
+    const twoPi = 2 * Math.PI * u;
+    const arch = Math.sin(Math.PI * u);
+    pos.set(
+      Math.sin(twoPi) * 0.17 * R,
+      Math.sin(twoPi * 2) * 0.045 * R + arch * 0.025 * R,
+      -0.23 * R * arch,
+    );
+    target.set(
+      -Math.sin(twoPi) * 0.03 * R,
+      -0.02 * R * arch,
+      -R,
+    );
+  }
+  return { pos, target };
+}
+
+function canvasToJpegBuffer(cnv, quality = 0.9) {
+  return new Promise((resolve, reject) => {
+    cnv.toBlob(async blob => {
+      if (!blob) return reject(new Error('Canvas frame capture failed'));
+      resolve(new Uint8Array(await blob.arrayBuffer()));
+    }, 'image/jpeg', quality);
+  });
+}
+
+async function encodeMp4ClientWebCodecs(W, H, fps, totalFrames, renderFrameAt) {
+  if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
+    throw new Error('WebCodecs VideoEncoder není v tomto prohlížeči podporován.');
+  }
+  const target = new ArrayBufferTarget();
+  const muxer = new Muxer({
+    target,
+    video: { codec: 'avc', width: W, height: H },
+    fastStart: 'in-memory',
+  });
+  const encoder = new VideoEncoder({
+    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+    error: err => { throw err; },
+  });
+  encoder.configure({
+    codec: 'avc1.42001f',
+    width: W,
+    height: H,
+    bitrate: 6_000_000,
+    framerate: fps,
+    hardwareAcceleration: isSoftwareGl ? 'prefer-software' : 'no-preference',
+  });
+  for (let i = 0; i < totalFrames; i++) {
+    renderFrameAt(i);
+    const vf = new VideoFrame(canvas, { timestamp: Math.round((i * 1_000_000) / fps) });
+    encoder.encode(vf, { keyFrame: i % 30 === 0 });
+    vf.close();
+    if (i % 6 === 0) {
+      setExportStatus(`Renderování MP4 průletu: ${i + 1} / ${totalFrames}…`);
+      await new Promise(r => setTimeout(r, 0));
+    }
+  }
+  await encoder.flush();
+  encoder.close();
+  muxer.finalize();
+  return new Blob([target.buffer], { type: 'video/mp4' });
+}
+
+async function exportMp4({ auto = false, durationSec, preset } = {}) {
+  if (!home || !layers.length || exportingNow) return null;
+  exportingNow = true;
+  const btn = $('exportMp4'), glbBtn = $('exportGlb'), label = btn.textContent;
+  btn.disabled = true; glbBtn.disabled = true; btn.textContent = 'Renderuji…';
+
+  const fps = isSoftwareGl ? 12 : 30;
+  const dur = Math.max(1, Math.min(15, Number(durationSec || $('flyDur').value) || 4));
+  const flyMode = preset || $('flyPreset').value || 'orbit-dolly';
+  const totalFrames = Math.round(dur * fps);
+  const W = isSoftwareGl ? 640 : 1280, H = isSoftwareGl ? 360 : 720;
+  const fileName = `${currentSceneName || 'scene'}_flythrough.mp4`;
+
+  const prevManual = window.__manual;
+  const prevSway = P.sway;
+  const prevPos = camera.position.clone();
+  const prevTarget = controls.target.clone();
+
+  let result = null;
+  try {
+    window.__manual = true;
+    P.sway = false;
+    swayAmt = 0;
+    swayOff.set(0, 0, 0);
+    window.__demo.size(W, H);
+
+    const dt = 1 / fps;
+    const renderFrameAt = i => {
+      const u = totalFrames > 1 ? i / totalFrames : 0;
+      const pose = computeFlyPose(flyMode, u, home, sceneScale);
+      camera.position.copy(pose.pos);
+      controls.target.copy(pose.target);
+      camera.lookAt(controls.target);
+      clock += dt;
+      uniforms.uTime.value = clock;
+      balls.step(dt);
+      paint.step(dt, balls.unit);
+      uniforms.uBallCount.value = balls.fill(uniforms.uBalls.value);
+      uniforms.uGlowCount.value = balls.fillGlow(uniforms.uGlowPos.value, uniforms.uGlowCol.value);
+      updateFlash(dt);
+      renderer.render(scene, camera);
+    };
+
+    const jpegFrames = [];
+    for (let i = 0; i < totalFrames; i++) {
+      renderFrameAt(i);
+      jpegFrames.push(await canvasToJpegBuffer(canvas, 0.9));
+      if (i % 4 === 0 || i === totalFrames - 1) {
+        setExportStatus(`Renderování MP4 průletu: ${i + 1} / ${totalFrames} snímků…`);
+        await new Promise(r => setTimeout(r, 0));
+      }
+    }
+
+    setExportStatus(`Kóduji H.264 MP4 (${fileName})…`);
+    let savedOnServer = false;
+    try {
+      const mjpegBlob = new Blob(jpegFrames, { type: 'image/jpeg' });
+      const saved = await sendStudioPayload({
+        op: 'encode-mp4',
+        name: fileName,
+        blob: mjpegBlob,
+        fps,
+        inputFormat: 'mjpeg',
+        postUrl: `/api/encode-mp4?name=${encodeURIComponent(fileName)}&fps=${fps}&syncDrive=1`,
+      });
+      if (saved && saved.ok) {
+        result = saved;
+        savedOnServer = true;
+        if (saved.exports) renderExportsList(saved.exports);
+        else await refreshExportsOnly();
+        if (!auto && result.downloadUrl) {
+          triggerBrowserDownload(result.downloadUrl, result.name);
+        }
+      }
+    } catch { /* fallback to client-side WebCodecs */ }
+
+    if (!savedOnServer) {
+      const mp4Blob = await encodeMp4ClientWebCodecs(W, H, fps, totalFrames, renderFrameAt);
+      triggerBrowserDownload(mp4Blob, fileName);
+      result = { ok: true, name: fileName, size: mp4Blob.size };
+    }
+
+    setExportStatus(
+      savedOnServer
+        ? `✓ MP4 průlet uložen do 03_Export_GLB/${result.name} (${formatBytes(result.size)})`
+        : `✓ MP4 průlet stažen: ${fileName} (${formatBytes(result.size)})`,
+    );
+  } catch (e) {
+    console.error(e);
+    setExportStatus(`Export MP4 selhal: ${e.message}`);
+    if (!auto) alert('Export MP4 failed: ' + e.message);
+  } finally {
+    window.__manual = prevManual;
+    P.sway = prevSway;
+    resize();
+    camera.position.copy(prevPos);
+    controls.target.copy(prevTarget);
+    controls.update();
+    renderer.render(scene, camera);
+    btn.disabled = false; glbBtn.disabled = false; btn.textContent = label;
+    exportingNow = false;
+  }
+  return result;
+}
+
+async function maybeAutoExport() {
+  const mode = $('autoExport').value;
+  if (!mode || mode === 'off' || !layers.length) return;
+  if (mode === 'glb' || mode === 'both') {
+    await exportGlb({ auto: true });
+  }
+  if (mode === 'mp4' || mode === 'both') {
+    await exportMp4({ auto: true });
+  }
+}
+
+$('exportGlb').addEventListener('click', () => exportGlb({ auto: false }));
+$('exportMp4').addEventListener('click', () => exportMp4({ auto: false }));
+
+// Restore or apply URL query parameters (?set=<id>&autoExport=off|glb|mp4|both)
+const urlParams = new URLSearchParams(location.search);
+const savedAuto = localStorage.getItem('atos_auto_export');
+const initialAuto = urlParams.get('autoExport') || savedAuto || 'glb';
+if (['off', 'glb', 'mp4', 'both'].includes(initialAuto)) {
+  $('autoExport').value = initialAuto;
+}
+$('autoExport').addEventListener('change', async e => {
+  localStorage.setItem('atos_auto_export', e.target.value);
+  if (e.target.value !== 'off' && layers.length) {
+    await maybeAutoExport();
+  }
+});
+
+window.__studio = {
+  refreshMapSets,
+  loadNb3Set,
+  exportGlb,
+  exportMp4,
+  getSets: () => studioSets,
+  getCurrentScene: () => currentSceneName,
+};
 
 drawSlots();
 drawLights();
 resize();
 requestAnimationFrame(frame);
-document.querySelector('#samples button').click();
+
+(async function initStudio() {
+  const requestedSet = urlParams.get('set');
+  const data = await refreshMapSets({ syncDrive: false });
+  const sets = data.sets || [];
+  if (requestedSet) {
+    const found = sets.find(s => s.id === requestedSet);
+    if (found) { await loadNb3Set(found); return; }
+  }
+  if (sets.length > 0) {
+    await loadNb3Set(sets[0]);
+  } else {
+    document.querySelector('#samples button')?.click();
+  }
+})();
+
