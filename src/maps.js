@@ -57,11 +57,12 @@ function stats(img) {
 // Decide what kind of map an image is, from its file name first and then its pixels.
 export function classify(img, name = '') {
   const f = name.toLowerCase();
-  if (/background|(^|[^a-z])bg([^a-z]|$)|layer[ _-]?0/.test(f)) return /depth/.test(f) ? 'bgdepth' : 'background';
-  if (/depth|disparity/.test(f)) return 'depth';
+  if (/bgdepth|bg[_-]?depth|background[_-]?depth|pozadi[_-]?hloubk/.test(f)) return 'bgdepth';
+  if (/background|(^|[^a-z])bg([^a-z]|$)|layer[ _-]?0|pozadi/.test(f)) return 'background';
+  if (/depth|disparity|hloubk/.test(f)) return 'depth';
   if (/normal/.test(f)) return 'normals';
   if (/seg|mask|instance/.test(f)) return 'segments';
-  if (/colou?r|rgb|albedo|photo/.test(f)) return 'color';
+  if (/colou?r|rgb|albedo|photo|foto|vstup|orig/.test(f)) return 'color';
   const s = stats(img);
   if (s.black > 0.5 || (s.black > 0.15 && s.vivid > 0.5)) return 'segments'; // coloured blobs on black
   if (s.unit > 0.48) return 'normals';              // most pixels decode to unit vectors (photos: ~0.3)
